@@ -1,10 +1,13 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  type AuthOperationOptions,
   type Credential,
+  type CredentialInfo,
+  type CredentialStore,
   getSupportedThinkingLevels,
-  InMemoryCredentialStore,
   InMemoryModelsStore,
   type Models,
   type ModelsStoreEntry,
@@ -104,70 +107,531 @@ function extractRateLimitsFromHeaders(
   };
 }
 
-export async function loadPiModelsAndAuth(options?: {
-  piAgentDir?: string;
-}): Promise<LoadedModelsConfig> {
-  const piAgentDir =
-    options?.piAgentDir ?? path.join(os.homedir(), ".pi", "agent");
+export interface FileCredentialStoreOptions {
+  /** Max time to wait for the cross-process lock file (ms). Default: 20_000. */
+  lockTimeoutMs?: number;
+  /** Lock age considered stale after an unclean exit (ms). Default: 30_000. */
+  lockStaleMs?: number;
+  /** Heartbeat interval for updating lock mtime while held (ms). Default: 5_000. */
+  lockRefreshMs?: number;
+  /** Called after a credential is stored or deleted. */
+  onChange?: (providerId: string, credential: Credential | undefined) => void;
+}
 
-  const credentials = new InMemoryCredentialStore();
-  const modelsStore = new InMemoryModelsStore();
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
-  let openaiAuth: OpenAIAuthMetadata = {
-    configured: false,
-    authType: "none",
-  };
+function isCredential(value: unknown): value is Credential {
+  if (!isPlainObject(value)) return false;
+  return value.type === "oauth" || value.type === "api_key";
+}
 
+function resolveAuthTarget(authPath: string): string {
+  try {
+    return fs.realpathSync(authPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      try {
+        const stat = fs.lstatSync(authPath);
+        if (stat.isSymbolicLink()) {
+          return path.resolve(path.dirname(authPath), fs.readlinkSync(authPath));
+        }
+      } catch {
+        // Not a symlink; resolve via parent directory if it exists.
+      }
+      try {
+        return path.join(
+          fs.realpathSync(path.dirname(authPath)),
+          path.basename(authPath),
+        );
+      } catch {
+        return path.resolve(authPath);
+      }
+    }
+    return path.resolve(authPath);
+  }
+}
+
+type ReadAuthResult =
+  | { ok: true; data: Record<string, unknown>; mtimeMs: number }
+  | { ok: false; error: unknown };
+
+function readAuthFile(target: string): ReadAuthResult {
+  try {
+    const stat = fs.statSync(target);
+    const raw = fs.readFileSync(target, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed)) {
+      return {
+        ok: false,
+        error: new Error("auth.json root must be a JSON object"),
+      };
+    }
+    return { ok: true, data: parsed, mtimeMs: stat.mtimeMs };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { ok: true, data: {}, mtimeMs: 0 };
+    }
+    return { ok: false, error: err };
+  }
+}
+
+function writeAuthFileAtomic(target: string, data: Record<string, unknown>): void {
+  const dir = path.dirname(target);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${target}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, target);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+function waitForPreviousOrAbort(
+  previous: Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!signal) return previous;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    const done = () => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    previous.then(done, done);
+  });
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * File-backed CredentialStore synced with `~/.pi/agent/auth.json`.
+ *
+ * Reads directly from disk so out-of-band `pi auth login` updates take effect
+ * without a restart, and persists OAuth refreshes atomically under an in-process
+ * queue plus a cross-process `<auth.json>.lock` directory so rotated refresh
+ * tokens survive daemon restarts and concurrent refreshes don't collide.
+ */
+export class FileCredentialStore implements CredentialStore {
+  private readonly authPath: string;
+  private readonly lockTimeoutMs: number;
+  private readonly lockStaleMs: number;
+  private readonly lockRefreshMs: number;
+  private readonly onChange?: (
+    providerId: string,
+    credential: Credential | undefined,
+  ) => void;
+  private readonly memory = new Map<string, Credential>();
+  /** Providers whose latest in-memory update failed to flush to disk, mapped to failure time. */
+  private readonly dirtyAt = new Map<string, number>();
+  private queue: Promise<void> = Promise.resolve();
+  private lastReadWarn?: string;
+
+  constructor(authPath: string, options?: FileCredentialStoreOptions) {
+    this.authPath = authPath;
+    this.lockTimeoutMs = options?.lockTimeoutMs ?? 20_000;
+    this.lockStaleMs = options?.lockStaleMs ?? 30_000;
+    this.lockRefreshMs = Math.max(
+      10,
+      Math.min(
+        options?.lockRefreshMs ?? 5_000,
+        Math.floor(this.lockStaleMs / 3),
+      ),
+    );
+    this.onChange = options?.onChange;
+  }
+
+  private warnReadError(err: unknown): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (this.lastReadWarn !== msg) {
+      this.lastReadWarn = msg;
+      console.warn(
+        `[mypi-server] Failed to read ${this.authPath}:`,
+        err,
+      );
+    }
+  }
+
+  private enqueue<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
+    const previous = this.queue;
+    let release!: () => void;
+    const nextSlot = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.queue = nextSlot;
+
+    return (async () => {
+      try {
+        await waitForPreviousOrAbort(previous, signal);
+      } catch (err) {
+        void previous.finally(() => release());
+        throw err;
+      }
+      try {
+        signal?.throwIfAborted();
+        return await task();
+      } finally {
+        release();
+      }
+    })();
+  }
+
+  private async withFileLock<T>(
+    target: string,
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    signal?.throwIfAborted();
+    const dir = path.dirname(target);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const lockDir = `${target}.lock`;
+    const deadline = Date.now() + this.lockTimeoutMs;
+
+    for (;;) {
+      signal?.throwIfAborted();
+      try {
+        fs.mkdirSync(lockDir, { mode: 0o700 });
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+          throw err;
+        }
+        try {
+          const stat = fs.statSync(lockDir);
+          if (Date.now() - stat.mtimeMs > this.lockStaleMs) {
+            const staleDir = `${lockDir}.stale-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+            try {
+              fs.renameSync(lockDir, staleDir);
+              fs.rmSync(staleDir, { recursive: true, force: true });
+              continue;
+            } catch {
+              // Another process recovered or released the lock first.
+            }
+          }
+        } catch {
+          // Lock was released between mkdir and stat; retry immediately.
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for credential lock: ${lockDir}`);
+        }
+        const delayMs = 20 + Math.floor(Math.random() * 25);
+        await sleepAbortable(delayMs, signal);
+      }
+    }
+
+    const heartbeat = setInterval(() => {
+      const now = new Date();
+      try {
+        fs.utimesSync(lockDir, now, now);
+      } catch {
+        // Ignore if lock was already released
+      }
+    }, this.lockRefreshMs);
+    heartbeat.unref?.();
+
+    try {
+      return await fn();
+    } finally {
+      clearInterval(heartbeat);
+      try {
+        fs.rmdirSync(lockDir);
+      } catch {
+        // Ignore ENOENT
+      }
+    }
+  }
+
+  private resolveFromDisk(
+    providerId: string,
+    disk: ReadAuthResult,
+  ): Credential | undefined {
+    const failedAt = this.dirtyAt.get(providerId);
+    if (failedAt !== undefined) {
+      if (disk.ok && disk.mtimeMs > failedAt) {
+        this.dirtyAt.delete(providerId);
+      } else {
+        return this.memory.get(providerId);
+      }
+    }
+    if (disk.ok) {
+      const raw = disk.data[providerId];
+      if (isCredential(raw)) {
+        const cloned = structuredClone(raw);
+        this.memory.set(providerId, cloned);
+        return cloned;
+      }
+      this.memory.delete(providerId);
+      return undefined;
+    }
+    return this.memory.get(providerId);
+  }
+
+  /** Synchronous read for status/metadata endpoints. */
+  readSync(providerId: string): Credential | undefined {
+    const target = resolveAuthTarget(this.authPath);
+    const disk = readAuthFile(target);
+    if (!disk.ok) {
+      this.warnReadError(disk.error);
+    } else {
+      this.lastReadWarn = undefined;
+    }
+    const cred = this.resolveFromDisk(providerId, disk);
+    return cred ? structuredClone(cred) : undefined;
+  }
+
+  async read(
+    providerId: string,
+    options?: AuthOperationOptions,
+  ): Promise<Credential | undefined> {
+    options?.signal?.throwIfAborted();
+    return this.readSync(providerId);
+  }
+
+  async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
+    options?.signal?.throwIfAborted();
+    const target = resolveAuthTarget(this.authPath);
+    const disk = readAuthFile(target);
+    if (!disk.ok) {
+      this.warnReadError(disk.error);
+    } else {
+      this.lastReadWarn = undefined;
+    }
+
+    const entries = new Map<string, Credential["type"]>();
+    if (disk.ok) {
+      for (const [providerId, raw] of Object.entries(disk.data)) {
+        if (isCredential(raw)) {
+          entries.set(providerId, raw.type);
+        }
+      }
+    } else {
+      for (const [providerId, cred] of this.memory.entries()) {
+        entries.set(providerId, cred.type);
+      }
+    }
+    for (const [providerId, failedAt] of this.dirtyAt.entries()) {
+      if (disk.ok && disk.mtimeMs > failedAt) {
+        this.dirtyAt.delete(providerId);
+        continue;
+      }
+      const mem = this.memory.get(providerId);
+      if (mem) {
+        entries.set(providerId, mem.type);
+      }
+    }
+
+    return [...entries.entries()].map(([providerId, type]) => ({
+      providerId,
+      type,
+    }));
+  }
+
+  modify(
+    providerId: string,
+    fn: (current: Credential | undefined) => Promise<Credential | undefined>,
+    options?: AuthOperationOptions,
+  ): Promise<Credential | undefined> {
+    return this.enqueue(async () => {
+      const target = resolveAuthTarget(this.authPath);
+      return this.withFileLock(
+        target,
+        async () => {
+          options?.signal?.throwIfAborted();
+          const disk = readAuthFile(target);
+          if (!disk.ok) {
+            this.warnReadError(disk.error);
+          } else {
+            this.lastReadWarn = undefined;
+          }
+          const current = this.resolveFromDisk(providerId, disk);
+          const next = await fn(current ? structuredClone(current) : undefined);
+          if (next === undefined) {
+            return current ? structuredClone(current) : undefined;
+          }
+          // Once `fn` returned a new credential (e.g. a rotated OAuth refresh
+          // token), persist it even if the caller's signal aborted mid-refresh.
+          const cloned = structuredClone(next);
+          this.memory.set(providerId, cloned);
+          if (disk.ok) {
+            const merged: Record<string, unknown> = { ...disk.data };
+            const flushedDirty: string[] = [];
+            for (const [dirtyProvider, failedAt] of this.dirtyAt.entries()) {
+              if (dirtyProvider === providerId) continue;
+              if (disk.mtimeMs > failedAt) {
+                this.dirtyAt.delete(dirtyProvider);
+              } else {
+                const mem = this.memory.get(dirtyProvider);
+                if (mem) {
+                  merged[dirtyProvider] = mem;
+                  flushedDirty.push(dirtyProvider);
+                }
+              }
+            }
+            merged[providerId] = cloned;
+            try {
+              writeAuthFileAtomic(target, merged);
+              this.dirtyAt.delete(providerId);
+              for (const p of flushedDirty) {
+                this.dirtyAt.delete(p);
+              }
+            } catch (err) {
+              this.dirtyAt.set(providerId, Math.max(Date.now(), disk.mtimeMs));
+              console.warn(
+                `[mypi-server] Failed to persist credentials to ${target}:`,
+                err,
+              );
+            }
+          } else {
+            this.dirtyAt.set(providerId, Date.now());
+            console.warn(
+              `[mypi-server] Skipping credential write to ${target} because existing auth.json is unreadable/invalid JSON`,
+            );
+          }
+          this.onChange?.(providerId, structuredClone(cloned));
+          return structuredClone(cloned);
+        },
+        options?.signal,
+      );
+    }, options?.signal);
+  }
+
+  delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
+    return this.enqueue(async () => {
+      options?.signal?.throwIfAborted();
+      const target = resolveAuthTarget(this.authPath);
+      if (
+        !fs.existsSync(target) &&
+        !this.memory.has(providerId) &&
+        !this.dirtyAt.has(providerId)
+      ) {
+        return;
+      }
+      await this.withFileLock(
+        target,
+        async () => {
+          options?.signal?.throwIfAborted();
+          const disk = readAuthFile(target);
+          this.memory.delete(providerId);
+          this.dirtyAt.delete(providerId);
+          if (disk.ok && Object.prototype.hasOwnProperty.call(disk.data, providerId)) {
+            const nextData: Record<string, unknown> = { ...disk.data };
+            const flushedDirty: string[] = [];
+            for (const [dirtyProvider, failedAt] of this.dirtyAt.entries()) {
+              if (disk.mtimeMs > failedAt) {
+                this.dirtyAt.delete(dirtyProvider);
+              } else {
+                const mem = this.memory.get(dirtyProvider);
+                if (mem) {
+                  nextData[dirtyProvider] = mem;
+                  flushedDirty.push(dirtyProvider);
+                }
+              }
+            }
+            delete nextData[providerId];
+            try {
+              writeAuthFileAtomic(target, nextData);
+              for (const p of flushedDirty) {
+                this.dirtyAt.delete(p);
+              }
+            } catch (err) {
+              console.warn(
+                `[mypi-server] Failed to persist credential deletion to ${target}:`,
+                err,
+              );
+            }
+          }
+          this.onChange?.(providerId, undefined);
+        },
+        options?.signal,
+      );
+    }, options?.signal);
+  }
+}
+
+function describeOpenAIAuth(
+  credentials: FileCredentialStore,
+): OpenAIAuthMetadata {
+  const cred =
+    credentials.readSync("openai") ?? credentials.readSync("openai-codex");
+  if (cred) {
+    if (cred.type === "oauth") {
+      const credObj = cred as unknown as Record<string, unknown>;
+      const scopes = Array.isArray(credObj.scopes)
+        ? (credObj.scopes as string[])
+        : [];
+      const isDirect = scopes.includes("chatgpt.tokens.use.direct");
+      return {
+        configured: true,
+        authType: "oauth",
+        subscriptionLabel: isDirect
+          ? "ChatGPT Subscription (Direct OAuth)"
+          : "ChatGPT Plus/Pro (Codex OAuth)",
+        tokenExpiresAt:
+          typeof credObj.expires === "number" ? credObj.expires : undefined,
+      };
+    }
+    if (cred.type === "api_key") {
+      return {
+        configured: true,
+        authType: "api_key",
+        subscriptionLabel: "OpenAI Platform API Key",
+      };
+    }
+  }
   if (process.env.OPENAI_API_KEY) {
-    openaiAuth = {
+    return {
       configured: true,
       authType: "api_key",
       subscriptionLabel: "OpenAI Platform API Key (ENV)",
     };
   }
+  return {
+    configured: false,
+    authType: "none",
+  };
+}
 
-  // 1. Seed credentials from ~/.pi/agent/auth.json (read-only on ~/.pi)
+export async function loadPiModelsAndAuth(options?: {
+  piAgentDir?: string;
+}): Promise<LoadedModelsConfig> {
+  const piAgentDir =
+    options?.piAgentDir ??
+    (process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"));
+
+  // 1. File-backed credential store synced with ~/.pi/agent/auth.json so
+  //    refreshed OAuth tokens survive restarts and re-logins are picked up live.
   const authPath = path.join(piAgentDir, "auth.json");
-  if (fs.existsSync(authPath)) {
-    try {
-      const rawAuth = JSON.parse(
-        fs.readFileSync(authPath, "utf8"),
-      ) as Record<string, Credential>;
-      for (const [providerId, cred] of Object.entries(rawAuth)) {
-        if (cred && typeof cred === "object" && "type" in cred) {
-          await credentials.modify(providerId, async () => cred);
-          if (providerId === "openai" || providerId === "openai-codex") {
-            const credObj = cred as unknown as Record<string, unknown>;
-            if (cred.type === "oauth") {
-              const scopes = Array.isArray(credObj.scopes)
-                ? (credObj.scopes as string[])
-                : [];
-              const isDirect = scopes.includes("chatgpt.tokens.use.direct");
-              openaiAuth = {
-                configured: true,
-                authType: "oauth",
-                subscriptionLabel: isDirect
-                  ? "ChatGPT Subscription (Direct OAuth)"
-                  : "ChatGPT Plus/Pro (Codex OAuth)",
-                tokenExpiresAt:
-                  typeof credObj.expires === "number"
-                    ? credObj.expires
-                    : undefined,
-              };
-            } else if (cred.type === "api_key") {
-              openaiAuth = {
-                configured: true,
-                authType: "api_key",
-                subscriptionLabel: "OpenAI Platform API Key",
-              };
-            }
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("[mypi-server] Failed to read ~/.pi/agent/auth.json:", err);
-    }
-  }
+  const credentials = new FileCredentialStore(authPath);
+  const modelsStore = new InMemoryModelsStore();
 
   // 2. Seed cached models catalog from ~/.pi/agent/models-store.json
   const modelsStorePath = path.join(piAgentDir, "models-store.json");
@@ -310,7 +774,9 @@ export async function loadPiModelsAndAuth(options?: {
     availableModels,
     defaultModel,
     defaultThinkingLevel,
-    openaiAuth,
+    get openaiAuth(): OpenAIAuthMetadata {
+      return describeOpenAIAuth(credentials);
+    },
     getOpenAIRateLimits: () => latestOpenAIRateLimits,
   };
 }
