@@ -1,23 +1,56 @@
-# MyPi — Pi Durable Mobile Companion
+# MyPi — Pi Durable Companion & Background Worker
 
-Run [Pi](https://pi.dev) coding sessions on your development machine and follow them from your phone over LAN or Tailscale. Built with React Native / Expo and `@earendil-works/pi-durable`.
+Run [Pi](https://pi.dev) coding sessions on a development machine or an always-on Mac mini, control them from your phone over LAN or Tailscale, and receive finished work on your laptop as a GitHub draft PR. Built with React Native / Expo and `@earendil-works/pi-durable`.
 
 > Personal, experimental software. Expect rough edges and no production guarantees.
 
+## How It Works
+
+```text
+Phone (MyPi app)                        Host / Mac mini (always on, Tailscale)
+┌───────────────────┐  HTTP + SSE    ┌──────────────────────────────────────────────────┐
+│ Sessions & Chat   │◄──────────────►│ mypi daemon (durable SQLite harnesses, full env) │
+│ ❓ / ✅ Notices    │  Android FGS   │  ├─ Agent tools: read/write/edit + ask_user     │
+│ Diff & Ship       │                │  │    bash ──► shell with GitHub/git creds gone  │
+└───────────────────┘                │  │    + pi-compat (AGENTS.md, skills, ponytail)  │
+                                     │  ├─ Worktrees: ~/.mypi/worktrees/<repo>-<id>     │
+                                     │  ├─ Ship: commit → push mypi/<id> → draft PR ────┼──► GitHub
+                                     │  └─ PR watcher: merged/closed → cleanup & archive│
+                                     └──────────────────────────────────────────────────┘
+                                                                                               │
+                                                                    Laptop: git fetch / merge ◄┘
+```
+
+The daemon runs **Ship** with your `gh` / git credentials, while the agent's shell runs with those credentials stripped. That boundary separates writing code from pushing it.
+
 ## Features
 
-- Streaming chat, thinking blocks, tool output, and Steer / Queue / Stop controls.
-- File browsing, model selection, and per-session drafts and reading position.
-- Workspace change lists with full-screen, single-column Git diffs.
-- Android background monitoring with local notifications. No third-party push account or credentials required.
-- The agent gets what the Pi CLI gives it: `AGENTS.md` / `CLAUDE.md` from `~/.pi/agent` and the repo, skills from `~/.agents/skills` and the repo's `.agents/skills` / `.pi/skills`, and ponytail (on by default, toggled per session).
-- Each session in a git repo works on its own branch, `mypi/<id>`, in its own worktree under `~/.mypi/worktrees`, started from a fresh `origin/<default>`; your checkout is never touched. The agent can ask you a question (a ❓ notification with answer chips), and a finished run sends ✅ with its summary and `+N −M`.
-- **Ship** commits what's left, pushes the session's branch and opens a draft PR with the daemon's `gh` login. It only ever pushes `mypi/` branches and never force-pushes. When the PR is merged or closed, the daemon removes the worktree and archives the session; Archive does the same by hand, asking first if work would be lost.
-- The agent shouldn't push by accident. Its shell runs with GitHub tokens, gh's login and git's credential helpers removed, and a guard blocks `git push`, `gh auth`, `gh pr merge` and keychain reads. This is not a sandbox: SSH keys and your files stay reachable, so protect default branches with GitHub rulesets.
+### Mobile Companion & Notifications
+- **Durable streaming chat:** thinking blocks, tool output, Steer / Queue / Stop controls, and session resume across daemon restarts.
+- **Mobile review:** file browser, model and thinking-level picker, per-session drafts and reading position, and full-screen single-column Git diffs (`merge-base(baseRef, HEAD)` + working tree).
+- **Local Android notifications:** foreground monitoring service (`mypi-monitor`) with no third-party push account required:
+  - **❓ Question** (`ask_user` tool) with choice chips so the agent pauses until you answer.
+  - **✅ Done** with the summary's first line and `+N −M` file counts.
+  - **⚠️ Error** when a run stops with a failure.
+
+### Pi Parity & Worker Lifecycle
+- **Pi CLI compatibility (`pi-compat`):** discovers `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` (global `~/.pi/agent` plus repo root down to `cwd`), loads skills from `.pi/skills`, `.agents/skills`, and `~/.agents/skills`, and toggles ponytail per session (on by default).
+- **Isolated Git worktrees:** every session opened on a Git repository gets its own branch (`mypi/<id>`) and worktree under `~/.mypi/worktrees`, created from a fresh `origin/<default>`. Your main checkout is never modified.
+- **Ship to draft PR:** stages and commits remaining changes (with an editable agent-suggested message), pushes `mypi/<id>`, and opens a draft PR via `gh`. Ship only pushes `mypi/` branches and never force-pushes or deletes remote branches.
+- **Automatic cleanup & Archive:** a background PR watcher polls open PRs every 5 minutes. When a PR is merged or closed, the daemon retires the worktree to `~/.mypi/worktrees/.mypi-trash/` (locked for 7 days for safety), deletes the local branch only if its tip is backed up in the base or merged PR, and archives the read-only session while keeping its transcript. Manual **Archive** warns first if uncommitted or unpushed work exists.
+- **Live OAuth sync:** reads `~/.pi/agent` (`auth.json`, `models-store.json`, `settings.json`), picks up out-of-band `pi auth login` updates live, and persists refreshed OAuth tokens atomically back to `auth.json` under a cross-process lock so rotated refresh tokens survive restarts.
+
+### Guardrails (Level 1)
+- The agent's shell strips `GH_*` / `GITHUB_*` tokens, points `GH_CONFIG_DIR` at an empty directory, and clears git `credential.helper` / `core.askPass`.
+- A `beforeTool` bash hook blocks `git push`, `git credential*`, `gh auth`, `gh pr merge`, macOS keychain reads (`security find-*` / `dump-keychain`), and `unset` / `env -u` / `env -i` on protected variables.
+- **Not a sandbox:** SSH keys, local files, and indirect shell invocations remain reachable. Protect default branches on GitHub with rulesets (no force-push, no deletion).
 
 ## Getting Started
 
-**Requirements:** Node.js 22.19+, npm, and Pi models/credentials configured in `~/.pi/agent`. Native Android builds also require the Android SDK and JDK 17+ (`JAVA_HOME`).
+**Requirements:**
+- Node.js 22.19+, npm, `git`, and `gh` (`gh auth login` for Ship and PR watching)
+- Pi models and credentials configured in `~/.pi/agent`
+- For native Android builds: Android SDK and JDK 17+ (`JAVA_HOME`)
 
 ### 1. Start the daemon
 
@@ -26,56 +59,79 @@ npm ci
 npm run server:start
 ```
 
-The daemon reads your existing Pi configuration without modifying it, stores its own data in `~/.mypi`, and prints a pairing QR code, URLs, and bearer token.
+The daemon loads your `~/.pi/agent` configuration (syncing refreshed OAuth tokens back to `auth.json`), stores sessions, worktrees, and tokens in `~/.mypi`, and prints a pairing QR code, LAN / Tailscale URLs, and bearer token.
 
-### 2. Install the Android App
+> Log in to Pi separately on each machine rather than copying `auth.json` — rotating OAuth refresh tokens can log the other machine out.
 
-For everyday use, build and install a standalone App with no Metro dependency:
+### 2. Build and install the Android app
+
+For everyday use, build a standalone release APK with no Metro dependency:
 
 ```bash
 cd apps/mobile
 EXPO_OFFLINE=1 npx expo run:android --variant release
 ```
 
-Connect a phone with USB debugging enabled or use an emulator. The APK is generated at `apps/mobile/android/app/build/outputs/apk/release/app-release.apk`.
+Connect a phone with USB debugging enabled or use an emulator. The APK is written to `apps/mobile/android/app/build/outputs/apk/release/app-release.apk`.
 
-### 3. Pair and create a session
+### 3. Pair and start a session
 
-Scan the daemon's QR code or enter its URL and token, then choose a project directory and create a session. Keep the development machine and daemon running.
+Scan the daemon's QR code (or enter its URL and bearer token), pick a repository or folder, and start a task.
 
-The app saves the server under the daemon's name: `MYPI_NAME`, or the hostname if unset. To rename a saved server, change `MYPI_NAME`, restart the daemon and scan its QR code again.
+- The app saves each server under `MYPI_NAME` (defaulting to the hostname). To rename a saved server, change `MYPI_NAME`, restart the daemon, and scan its QR code again.
+- Use a trusted LAN, Tailscale, or HTTPS; the bearer token grants full access to the daemon. USB `adb reverse` forwarding is for wired debugging only.
 
-Use a trusted LAN, Tailscale, or HTTPS; the bearer token grants access to the daemon. USB localhost forwarding is for wired debugging only.
+## Always-on Mac Setup (Optional)
 
-### Always-on Mac (optional)
+To run MyPi continuously on a dedicated Mac (for example a Mac mini):
 
-To keep the daemon running on another Mac, clone the repo there (for example to `~/services/mypi`), run `npm ci`, and log in to Pi on that machine. Then install the LaunchAgent from inside its logged-in GUI session:
+1. Clone this repository on that host (default: `~/services/mypi`), run `npm ci`, and run `pi` login + `gh auth login` on the machine itself.
+2. Put host-specific overrides in `~/.mypi/daemon.env` (for example `MYPI_NAME=mini`, or custom `PATH` / `NVM_DIR`).
+3. Install the LaunchAgent from inside the host's logged-in GUI session (so macOS Keychain access for `gh` works after reboot):
 
 ```bash
-zsh scripts/mini/install-launchagent.sh   # starts now and at login; logs in ~/Library/Logs/mypi/daemon.log
+zsh scripts/mini/install-launchagent.sh
 ```
 
-Host-specific settings go in `~/.mypi/daemon.env` on that machine (for example `MYPI_NAME=mini`, or a `PATH` that finds your Node), which the LaunchAgent and `deploy:mini` load each time. nvm's default Node is used when nvm is installed, otherwise `node` from `PATH`.
+Logs are written to `~/Library/Logs/mypi/daemon.log`. The LaunchAgent and deploy script load `~/.mypi/daemon.env` and use nvm's `default` Node when present.
 
-From your laptop, `npm run deploy:mini` pulls the latest default branch on that host over SSH, reinstalls dependencies only when `package-lock.json` changed, and restarts the daemon. Running sessions resume after the restart. Set `MYPI_MINI_HOST` (default `mac-mini`, an `~/.ssh/config` alias) and `MYPI_MINI_DIR` (default `services/mypi`) to match your setup.
+### Deploying from your laptop
+
+```bash
+npm run deploy:mini
+```
+
+`scripts/deploy-mini.sh` connects over SSH (`MYPI_MINI_HOST`, default `mac-mini`), fast-forwards the checkout (`MYPI_MINI_DIR`, default `services/mypi`), runs `npm ci` only when `package-lock.json` changed, restarts `dev.mypi.daemon` via `launchctl kickstart -k`, and waits for `/healthz`. Running sessions resume automatically.
+
+## Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MYPI_PORT` | `4780` | HTTP / SSE listening port (`4781` in `server:dev`) |
+| `MYPI_HOST` | `0.0.0.0` | Bind address |
+| `MYPI_DATA_DIR` | `~/.mypi` | Sessions, catalog, worktrees, and `token.txt` (`~/.mypi-dev` in `server:dev`) |
+| `MYPI_NAME` | `os.hostname()` | Server display name shown in the pairing URI and mobile app |
+| `MYPI_TOKEN` | `<dataDir>/token.txt` | Override the generated bearer token |
+| `PI_CODING_AGENT_DIR` | `~/.pi/agent` | Directory containing Pi `auth.json`, `models-store.json`, and `settings.json` |
+| `MYPI_MINI_HOST` | `mac-mini` | SSH host alias used by `npm run deploy:mini` |
+| `MYPI_MINI_DIR` | `services/mypi` | Checkout path on the always-on host used by `npm run deploy:mini` |
 
 ## Development
 
-Run these commands from the repository root:
+Run commands from the repository root:
 
 ```bash
-npm run mobile:android  # Native debug build; requires Metro for the UI
-npm run mobile:start    # Expo Go preview, without background monitoring
+npm run server:dev      # Watch-mode daemon on port 4781 with data in ~/.mypi-dev
+npm run mobile:android  # Native debug build (requires Metro)
+npm run mobile:start    # Expo Go preview (without Android background monitoring)
 npm run mobile:ios      # iOS Simulator
 npm run mobile:web      # Browser preview
 
-npm run check
-npm test
+npm run check           # Typecheck all workspaces (@mypi/shared, @mypi/server, @mypi/mobile)
+npm test                # Run all workspace unit/integration tests
 ```
 
-`npm run server:dev` runs a watch-mode daemon on port 4781 with data in `~/.mypi-dev`, so experiments stay separate from a daemon on the default port 4780.
-
-Launch scripts skip Expo metadata network requests. Native changes require rebuilding the App. After generating the Android project, run native tests with:
+Launch scripts skip Expo metadata network requests. Native changes require rebuilding the app. After generating the Android project, run native monitor tests with:
 
 ```bash
 cd apps/mobile/android
@@ -84,6 +140,7 @@ cd apps/mobile/android
 
 ## Repository Layout
 
-- `packages/shared` — wire protocol, HTTP/SSE client, and session reducer.
-- `packages/server` — durable session daemon and workspace Git operations.
-- `apps/mobile` — React Native UI; `modules/mypi-monitor` contains the Android foreground service.
+- `packages/shared` — wire protocol (`protocol.ts`), HTTP/SSE client (`client.ts`), and session reducer (`reducer.ts`).
+- `packages/server` — durable session daemon (`harness-mgr.ts`, `routes.ts`), file-backed OAuth credential store (`auth-loader.ts`), Git diff/worktree/Ship services (`git-service.ts`, `worktree-service.ts`, `ship.ts`), and agent extensions (`extensions/pi-compat.ts`, `extensions/ask-user.ts`, `extensions/guard.ts`).
+- `apps/mobile` — React Native / Expo client; `modules/mypi-monitor` contains the Android foreground monitoring service.
+- `scripts` — `deploy-mini.sh` and `mini/` LaunchAgent scripts for an always-on Mac host.
