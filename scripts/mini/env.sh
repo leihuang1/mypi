@@ -2,6 +2,13 @@
 # Gives non-login shells (launchd jobs, ssh commands) a login-shell PATH, the
 # per-host settings in ~/.mypi/daemon.env, and nvm's default Node when nvm exists.
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH"
+# macOS has no C.UTF-8 locale; SSH forwarding it breaks perl-based tools like shasum.
+for _loc_var in LANG LC_ALL LC_CTYPE; do
+  if [[ "${(P)_loc_var:-}" == "C.UTF-8" ]]; then
+    export "${_loc_var}=en_US.UTF-8"
+  fi
+done
+unset _loc_var
 export LANG="${LANG:-en_US.UTF-8}"
 
 # Loaded first so it can also set PATH or NVM_DIR for a custom Node install.

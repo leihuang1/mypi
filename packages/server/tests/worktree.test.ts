@@ -730,7 +730,7 @@ it("keeps ignored files in build folders, finds a removed worktree under another
   git(d.path, "commit", "-qm", "detached d4");
   fs.rmSync(path.join(real, "wts"), { recursive: true, force: true });
   assert.equal((await worktreeWork(linked)).unpushed, 1, "through the link");
-  fs.rmSync(link);
+  fs.unlinkSync(link);
   assert.equal((await worktreeWork(linked)).unpushed, 1, "by name");
   assert.equal((await removeSessionWorktree(linked, { force: true })).removed, true);
   assert.equal(git(repo, "log", "-1", "--format=%s", `${d.branch}-detached`), "detached d4");
