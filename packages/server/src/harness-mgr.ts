@@ -73,6 +73,8 @@ const execFileAsync = promisify(execFile);
 
 interface CatalogEntry {
   id: string;
+  /** Client idempotency key from POST /v1/sessions so retries after a dropped response don't duplicate sessions. */
+  createRequestId?: string;
   name: string;
   cwd: string;
   model: ModelRef;
@@ -258,6 +260,8 @@ export class HarnessManager {
   private prTimer: ReturnType<typeof setInterval> | undefined;
   /** Why each session's worktree was last kept by the PR cleanup, so a kept one is logged once, not every round. */
   private readonly keptWorktrees = new Map<string, string>();
+  /** In-flight POST /v1/sessions keyed by client requestId to coalesce concurrent retries. */
+  private readonly pendingCreates = new Map<string, Promise<SessionSummary>>();
   private checkingPullRequests = false;
   private closing = false;
   private closePromise: Promise<void> | null = null;
@@ -840,7 +844,20 @@ export class HarnessManager {
   }
 
   async createSession(req: CreateSessionRequest): Promise<SessionSummary> {
-    return this.trackOp(async () => {
+    const createKey = req.requestId?.trim() || undefined;
+    if (createKey) {
+      const existing = this.catalog.sessions.find((s) => s.createRequestId === createKey);
+      if (existing) {
+        return this.trackOp(async () => {
+          await this.openManagedSession(existing);
+          return this.buildSessionSummary(existing);
+        });
+      }
+      const inFlight = this.pendingCreates.get(createKey);
+      if (inFlight) return inFlight;
+    }
+
+    const work = this.trackOp(async () => {
       const resolvedCwd = this.expandUserPath(
         req.cwd || this.startDirs[0] || os.homedir(),
       );
@@ -858,6 +875,7 @@ export class HarnessManager {
 
       const meta: CatalogEntry = {
         id,
+        ...(createKey ? { createRequestId: createKey } : {}),
         name: defaultName,
         cwd: worktree ? worktreeCwd(worktree) : resolvedCwd,
         worktree,
@@ -879,6 +897,16 @@ export class HarnessManager {
       await this.openManagedSession(meta);
       return this.buildSessionSummary(meta);
     });
+
+    if (!createKey) return work;
+    this.pendingCreates.set(createKey, work);
+    try {
+      return await work;
+    } finally {
+      if (this.pendingCreates.get(createKey) === work) {
+        this.pendingCreates.delete(createKey);
+      }
+    }
   }
 
   async getSessionSummary(sessionId: string): Promise<SessionSummary> {

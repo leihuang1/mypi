@@ -432,4 +432,78 @@ describe("@mypi/server integration test", () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("deduplicates POST /v1/sessions by requestId across concurrent retries, lost responses, and restarts (#3)", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mypi-idempotent-create-"));
+    const dataDir = path.join(tmpRoot, "data");
+    const workDir = path.join(tmpRoot, "workspace");
+    fs.mkdirSync(workDir, { recursive: true });
+
+    let running = await startMyPiServer({
+      port: 0,
+      host: "127.0.0.1",
+      dataDir,
+      startDirs: [workDir],
+      silent: true,
+    });
+
+    try {
+      const client = new MyPiClient({
+        baseUrl: `http://127.0.0.1:${running.port}`,
+        token: running.token,
+      });
+
+      // Concurrent duplicate creation requests with the same requestId coalesce to one session.
+      const [first, second] = await Promise.all([
+        client.createSession({ requestId: "create-req-1", name: "Task A", cwd: workDir }),
+        client.createSession({ requestId: "create-req-1", name: "Task A", cwd: workDir }),
+      ]);
+      assert.equal(first.id, second.id);
+
+      // Sequential retry after a dropped response returns the exact same session.
+      const retried = await client.createSession({
+        requestId: "create-req-1",
+        name: "Task A",
+        cwd: workDir,
+      });
+      assert.equal(retried.id, first.id);
+      assert.equal((await client.listSessions()).length, 1);
+
+      // Persists across daemon restart too.
+      await running.close();
+      running = await startMyPiServer({
+        port: 0,
+        host: "127.0.0.1",
+        dataDir,
+        startDirs: [workDir],
+        silent: true,
+      });
+      const afterRestartClient = new MyPiClient({
+        baseUrl: `http://127.0.0.1:${running.port}`,
+        token: running.token,
+      });
+      const afterRestart = await afterRestartClient.createSession({
+        requestId: "create-req-1",
+        name: "Task A",
+        cwd: workDir,
+      });
+      assert.equal(afterRestart.id, first.id);
+      assert.equal((await afterRestartClient.listSessions()).length, 1);
+
+      // Invalid requestId rejected with 400.
+      const badRes = await fetch(`http://127.0.0.1:${running.port}/v1/sessions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${running.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ cwd: workDir, requestId: 12345 }),
+      });
+      assert.equal(badRes.status, 400);
+
+      await running.close();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

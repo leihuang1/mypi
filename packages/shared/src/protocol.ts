@@ -190,6 +190,8 @@ export interface SessionSummary {
 }
 
 export interface CreateSessionRequest {
+  /** Optional client-generated idempotency key so retries after a lost response return the same session. */
+  requestId?: string;
   name?: string;
   cwd: string;
   model?: ModelRef;

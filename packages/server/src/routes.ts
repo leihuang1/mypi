@@ -229,6 +229,14 @@ export function createRequestHandler(options: {
       // POST /v1/sessions
       if (req.method === "POST" && pathname === "/v1/sessions") {
         const body = await readJsonBody<CreateSessionRequest>(req);
+        if (
+          body.requestId !== undefined &&
+          (typeof body.requestId !== "string" ||
+            body.requestId.length > 200 ||
+            body.requestId.includes("\0"))
+        ) {
+          throw new BadRequestError("requestId must be a valid string");
+        }
         const created = await manager.createSession(body);
         sendJson(res, 201, created);
         return;
