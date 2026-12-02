@@ -34,7 +34,7 @@ function composer(onSend: (request: SendMessageRequest, state: any) => Promise<v
   state.setFailedDraft = (value: unknown) => { state.failedDraft = value; };
   state.client = { sendMessage: (_id: string, request: SendMessageRequest) => onSend(request, state) };
   return loadScreenHandlers(
-    new URL("../src/screens/SessionDetailScreen.tsx", import.meta.url),
+    new URL("../src/components/SessionWorkspace.tsx", import.meta.url),
     ["submitMessage", "handleSend", "handleRetryFailedDraft", "handleDismissFailedDraft", "handleRestoreFailedDraft"],
     state,
   );

@@ -1,11 +1,5 @@
 import type { SendMessageRequest } from "@mypi/shared";
 
-export type AppScreenName =
-  | "sessions"
-  | "pair"
-  | "new-session"
-  | "session-detail";
-
 export interface FailedSubmissionDraft extends SendMessageRequest {
   error: string;
   /** The question this message answered, kept for a Retry: by then the agent may be asking another. */

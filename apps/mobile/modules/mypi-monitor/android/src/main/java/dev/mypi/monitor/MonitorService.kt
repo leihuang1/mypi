@@ -220,9 +220,11 @@ class MonitorService : Service() {
 
   private fun showNotice(serverId: String, sessionId: String, cursor: String, title: String, body: String, kind: String, createdAt: Long) {
     val channel = noticeChannel(kind)
-    val uri = Uri.Builder().scheme("mypi").authority("session")
+    val uriBuilder = Uri.Builder().scheme("mypi").authority("session")
       .appendQueryParameter("serverId", serverId).appendQueryParameter("sessionId", sessionId)
-      .appendQueryParameter("eventId", cursor).build()
+      .appendQueryParameter("eventId", cursor)
+    if (kind == "done") uriBuilder.appendQueryParameter("tab", "review")
+    val uri = uriBuilder.build()
     val publicVersion = builder(channel).setSmallIcon(R.drawable.mypi_notification)
       .setContentTitle("MyPi").setContentText(if (channel == QUESTION_CHANNEL) "Agent 在等你回答" else "有新的运行动态").build()
     val notification = builder(channel)

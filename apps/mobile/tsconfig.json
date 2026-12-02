@@ -5,5 +5,5 @@
     "noEmit": true,
     "types": ["react"]
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "App.tsx", "index.js"]
+  "include": ["app/**/*.ts", "app/**/*.tsx", "src/**/*.ts", "src/**/*.tsx"]
 }

@@ -1,33 +1,41 @@
 import { Platform } from "react-native";
 
-// Shared design tokens so every screen uses one palette, type scale, and touch size.
+// Restrained, high-clarity dark palette inspired by modern developer tools.
 export const colors = {
-  bg: "#0e1116",
-  surface: "#161a22",
-  surfaceRaised: "#1d222c",
-  surfaceSunken: "#0a0d12",
-  border: "#262c38",
-  borderStrong: "#343b4a",
+  bg: "#090b0f",
+  surface: "#11141b",
+  surfaceRaised: "#171c26",
+  surfaceHover: "#1d2330",
+  surfaceSunken: "#0c0e14",
+  border: "#1e2430",
+  borderStrong: "#2b3344",
 
-  text: "#e8ebf0",
-  textMuted: "#a3abb9",
-  textFaint: "#737c8c",
+  text: "#eceff4",
+  textSecondary: "#c4cbd6",
+  textMuted: "#8d96a6",
+  textFaint: "#5f6878",
 
-  accent: "#4c8dff",
-  accentSoft: "#1b2b48",
-  accentText: "#9cc0ff",
+  accent: "#5b8def",
+  accentSoft: "rgba(91, 141, 239, 0.14)",
+  accentBorder: "rgba(91, 141, 239, 0.32)",
+  accentText: "#9cbcf9",
   onAccent: "#ffffff",
 
-  success: "#3ecf8e",
-  successSoft: "#12332a",
-  warning: "#f0b43c",
-  warningSoft: "#3a2c10",
-  danger: "#f2685f",
-  dangerSoft: "#3a1a1a",
-  dangerText: "#ffb4ad",
+  success: "#3bc98b",
+  successSoft: "rgba(59, 201, 139, 0.12)",
+  successBorder: "rgba(59, 201, 139, 0.28)",
+
+  warning: "#e5a93c",
+  warningSoft: "rgba(229, 169, 60, 0.12)",
+  warningBorder: "rgba(229, 169, 60, 0.30)",
+
+  danger: "#e5605a",
+  dangerSoft: "rgba(229, 96, 90, 0.12)",
+  dangerBorder: "rgba(229, 96, 90, 0.30)",
+  dangerText: "#f7aba6",
 };
 
-export const radius = { sm: 8, md: 12, lg: 16, pill: 999 };
+export const radius = { xs: 6, sm: 8, md: 12, lg: 16, pill: 999 };
 
 export const space = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24 };
 
@@ -35,6 +43,7 @@ export const space = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24 };
 export const touch = 44;
 
 export const font = {
+  micro: 11,
   caption: 12,
   small: 13,
   body: 15,

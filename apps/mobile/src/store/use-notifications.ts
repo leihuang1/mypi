@@ -1,23 +1,22 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, AppState, Linking, PermissionsAndroid, Platform } from "react-native";
+import { AppState, PermissionsAndroid, Platform } from "react-native";
 import { monitor, type MonitorState } from "../../modules/mypi-monitor";
-import { parseNotificationLink } from "./notification-link";
 import type { SavedServerProfile } from "./server-store";
 
-export function useNotifications({ servers, server, sessionId, onOpen }: {
+/**
+ * Manages the Android foreground monitor service (mypi-monitor) state, credentials sync,
+ * and active-session suppression. Notification deep-link navigation is owned exclusively
+ * by Expo Router's /session relay route (app/session/index.tsx) to avoid dual navigation (#3).
+ */
+export function useNotifications({ servers, server, sessionId }: {
   servers: SavedServerProfile[];
   server: SavedServerProfile | null;
   sessionId?: string;
-  onOpen: (serverId: string, sessionId: string) => Promise<void>;
 }) {
   const [state, setState] = useState<MonitorState | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const changing = useRef(false);
-  const initialUrl = useRef<string | null>(null);
-  const opening = useRef<string | null>(null);
-  const onOpenRef = useRef(onOpen);
-  onOpenRef.current = onOpen;
   const enabled = Boolean(server && state?.enabledServerIds.includes(server.id));
   const running = Boolean(enabled && state?.running);
 
@@ -55,26 +54,6 @@ export function useNotifications({ servers, server, sessionId, onOpen }: {
     const listener = AppState.addEventListener("change", (next) => update(next === "active"));
     return () => { listener.remove(); update(false); };
   }, [server?.id, sessionId]);
-
-  useEffect(() => {
-    const open = async (url: string, initial = false) => {
-      const target = parseNotificationLink(url);
-      if (!target || !servers.some((item) => item.id === target.serverId) || opening.current === url) return;
-      if (initial && initialUrl.current === url) return;
-      if (initial) initialUrl.current = url;
-      opening.current = url;
-      try {
-        await onOpenRef.current(target.serverId, target.sessionId);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : "无法打开通知对应的会话";
-        setError(message);
-        Alert.alert("暂时无法打开会话", message);
-      } finally { opening.current = null; }
-    };
-    const listener = Linking.addEventListener("url", ({ url }) => { void open(url); });
-    void Linking.getInitialURL().then((url) => { if (url) return open(url, true); }).catch(() => {});
-    return () => listener.remove();
-  }, [servers]);
 
   const toggle = async () => {
     if (!server || !monitor || changing.current) return;
