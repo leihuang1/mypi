@@ -136,6 +136,27 @@ describe("@mypi/server integration test", () => {
     }
   });
 
+  it("keeps a rejected settings edit out of the session, even after a bookmark save and restart", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "mypi-settings-"));
+    const options = { dataDir: path.join(cwd, "data"), startDirs: [cwd], modelsConfig: await loadPiModelsAndAuth({ piAgentDir: cwd }) };
+    let manager = new HarnessManager(options);
+    try {
+      const original = await manager.createSession({ name: "Original", cwd, worktree: false });
+      await assert.rejects(manager.updateSession(original.id, {
+        name: "Renamed", ponytail: false, cwd: path.join(cwd, "missing"),
+      }), /Working directory does not exist/);
+      const afterRejection = await manager.getSessionSummary(original.id);
+      manager.updateBookmark({ path: cwd, bookmarked: true });
+      await manager.close();
+      manager = new HarnessManager(options);
+      assert.deepEqual(afterRejection, original);
+      assert.deepEqual(await manager.getSessionSummary(original.id), original);
+    } finally {
+      await manager.close();
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("handles malformed Host header (#1), missing SSE session 404 (#2), and clean shutdown with active SSE (#16, #18)", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mypi-edge-"));
     const running = await startMyPiServer({

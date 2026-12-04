@@ -929,20 +929,12 @@ export class HarnessManager {
         throw new Error(`Session not found: ${sessionId}`);
       }
       return this.admit(meta, "改设置", async () => {
-
-        if (req.name && req.name.trim()) {
-          meta.name = req.name.trim();
-        }
-        if (req.model) {
-          meta.model = req.model;
-        }
-        if (req.thinkingLevel) {
-          meta.thinkingLevel = req.thinkingLevel;
-        }
-        if (typeof req.ponytail === "boolean") {
-          meta.ponytail = req.ponytail;
-        }
-        if (req.cwd && req.cwd.trim()) {
+        const changes: UpdateSessionRequest = {};
+        if (req.name?.trim()) changes.name = req.name.trim();
+        if (req.model) changes.model = req.model;
+        if (req.thinkingLevel) changes.thinkingLevel = req.thinkingLevel;
+        if (typeof req.ponytail === "boolean") changes.ponytail = req.ponytail;
+        if (req.cwd?.trim()) {
           const resolvedCwd = this.expandUserPath(req.cwd);
           if (
             !fs.existsSync(resolvedCwd) ||
@@ -955,23 +947,18 @@ export class HarnessManager {
           if (relative !== undefined && (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))) {
             throw new Error(`This session works in its own worktree; its folder must stay inside ${meta.worktree!.path}`);
           }
-          meta.cwd = resolvedCwd;
+          changes.cwd = resolvedCwd;
         }
-        meta.updatedAt = Date.now();
-        this.saveCatalog();
 
         const managed = await this.openManagedSession(meta);
-        if (req.model || req.thinkingLevel || req.cwd) {
-          await managed.root.configure(
-            {
-              model: req.model ?? meta.model,
-              thinkingLevel: req.thinkingLevel ?? meta.thinkingLevel,
-              cwd: meta.cwd,
-            },
-            BACKGROUND_CONTEXT,
-          );
+        const { model, thinkingLevel, cwd } = changes;
+        if (model || thinkingLevel || cwd) {
+          await managed.root.configure({ model, thinkingLevel, cwd }, BACKGROUND_CONTEXT);
         }
-
+        const updated = { ...meta, ...changes, updatedAt: Date.now() };
+        this.saveCatalog({ ...this.catalog, sessions: this.catalog.sessions.map((s) => s === meta ? updated : s) });
+        // The live session holds this entry by reference. Publish only after the catalog write succeeds.
+        Object.assign(meta, updated);
         return this.buildSessionSummary(meta);
       });
     });

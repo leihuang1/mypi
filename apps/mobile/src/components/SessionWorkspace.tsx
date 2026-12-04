@@ -24,7 +24,6 @@ import {
   type ModelRef,
   type MyPiClient,
   reduceSseFrame,
-  type SendMessageRequest,
   type SessionLiveState,
   type SessionSummary,
   type ShipPreview,
@@ -38,15 +37,13 @@ import { ToolCallCard } from "./ToolCallCard";
 import type { SessionTab } from "../store/notification-link";
 import { repoDisplayName } from "../store/inbox";
 import {
-  type FailedSubmissionDraft,
-  restoreFailedDraftToInput,
-} from "../store/session-lifecycle";
-import {
+  type ChatSubmission,
   flushSessionViews,
   getSessionView,
-  persistSessionViews,
+  resolveSessionDraft,
   saveSessionView,
   sessionViewKey,
+  submitSessionDraft,
 } from "../store/session-view-store";
 import { useWorkspaceChanges } from "../store/use-workspace-changes";
 import { colors, font, MONO_FONT, radius, space, touch } from "../theme";
@@ -176,12 +173,10 @@ export function SessionWorkspace({
   const [showFilesModal, setShowFilesModal] = useState(false);
   const [expandedDiffPath, setExpandedDiffPath] = useState<string | null>(null);
 
-  const [inputText, setInputText] = useState(savedView.draft);
+  const [inputText, renderInputText] = useState(savedView.draft);
   const inputTextRef = useRef(savedView.draft);
   const [sending, setSending] = useState(false);
-  const [failedDraft, setFailedDraft] = useState<FailedSubmissionDraft | null>(
-    savedView.failedDraft,
-  );
+  const [failedDraft, setFailedDraft] = useState(savedView.failedDraft);
   const [hasNewMessages, setHasNewMessages] = useState(false);
   const [snapshotReady, setSnapshotReady] = useState(false);
 
@@ -245,9 +240,13 @@ export function SessionWorkspace({
   const [quickFilter, setQuickFilter] = useState("");
   const [loadingQuickFiles, setLoadingQuickFiles] = useState(false);
 
+  const setInputText = (value: string) => {
+    inputTextRef.current = value;
+    renderInputText(value);
+  };
+
   const updateInputText = (next: string | ((prev: string) => string)) => {
     const value = typeof next === "function" ? next(inputTextRef.current) : next;
-    inputTextRef.current = value;
     setInputText(value);
     saveSessionView(viewKey, { draft: value });
   };
@@ -507,83 +506,45 @@ export function SessionWorkspace({
     };
   }, [bottomTray, quickBrowsePath, activeCwd, client]);
 
-  /** `answers`: the question this message answers, taken when it was first sent (a Retry keeps it). */
-  const submitMessage = async (request: SendMessageRequest, answers: number | undefined) => {
+  const submitMessage = async (action: ChatSubmission) => {
+    if (sending) return;
     const targetSessionId = session.id;
+    const attempt = submitSessionDraft(serverId, targetSessionId, client, action);
+    if (!attempt) {
+      setFailedDraft(getSessionView(viewKey).failedDraft);
+      return;
+    }
     setSending(true);
-    const pending = { ...request, answers, error: "发送结果尚未确认" };
-    saveSessionView(viewKey, { failedDraft: pending });
-    let persisted = false;
-    try {
-      await persistSessionViews();
-      persisted = true;
-      if (getSessionView(viewKey).failedDraft !== pending) return;
-      const sent = await client.sendMessage(targetSessionId, request);
-      if (getSessionView(viewKey).failedDraft !== pending) return;
-      saveSessionView(viewKey, { failedDraft: null });
-      const withdrawn =
-        (sent?.status === "unanswered" && !sent.placed) ||
-        (sent !== undefined && withdrawnRef.current.has(sent.submissionId));
-      if (
-        answers !== undefined &&
-        !withdrawn &&
-        mountedRef.current &&
-        currentSessionIdRef.current === targetSessionId
-      ) {
-        answeredRef.current.set(answers, sent?.submissionId);
-        if (sessionRef.current.question?.id === answers) {
-          applySummary({ ...sessionRef.current, status: "running", question: undefined });
-          refreshSummary();
-        }
+    if (action !== "retry") {
+      isNearBottomRef.current = true;
+      if ("draft" in action) {
+        setInputText("");
+        setBottomTray(null);
       }
-      if (mountedRef.current && currentSessionIdRef.current === targetSessionId) {
-        setFailedDraft(null);
-        setConnError(null);
-      }
-    } catch (err) {
-      if (getSessionView(viewKey).failedDraft !== pending) return;
-      const detail = err instanceof Error ? err.message : String(err);
-      const error = persisted
-        ? detail
-        : `无法保存消息，本次未发送。请检查设备存储后重试：${detail}`;
-      saveSessionView(viewKey, { failedDraft: { ...request, answers, error } });
-      if (mountedRef.current && currentSessionIdRef.current === targetSessionId) {
-        setFailedDraft({ ...request, answers, error });
-        setConnError(error);
-      }
-    } finally {
-      if (mountedRef.current && currentSessionIdRef.current === targetSessionId) {
-        setSending(false);
-      }
+    }
+    const result = await attempt;
+    if (!mountedRef.current || currentSessionIdRef.current !== targetSessionId) return;
+    setSending(false);
+    if (!result) return;
+    setFailedDraft(result.failedDraft ?? null);
+    setConnError(result.failedDraft?.error ?? null);
+    if (result.failedDraft || result.answers === undefined) return;
+    const { sent, answers } = result;
+    if ((sent?.status === "unanswered" && !sent.placed) || (sent && withdrawnRef.current.has(sent.submissionId))) return;
+    answeredRef.current.set(answers, sent?.submissionId);
+    if (sessionRef.current.question?.id === answers) {
+      applySummary({ ...sessionRef.current, status: "running", question: undefined });
+      refreshSummary();
     }
   };
 
-  const handleSend = async (whenBusy: "steer" | "followUp" = "steer") => {
-    const content = inputTextRef.current.trim();
-    if (!content || sending || failedDraft) return;
-    const requestId = `mobile-${session.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    isNearBottomRef.current = true;
-    updateInputText("");
-    setBottomTray(null);
-    await submitMessage({ requestId, content, whenBusy }, sessionRef.current.question?.id);
-  };
+  const handleSend = (whenBusy: "steer" | "followUp" = "steer") =>
+    submitMessage({ draft: inputTextRef.current, whenBusy, answers: sessionRef.current.question?.id });
 
-  const handleRetryFailedDraft = async () => {
-    if (!failedDraft || sending) return;
-    const { error, answers, ...request } = failedDraft;
-    await submitMessage(request, answers);
-  };
-
-  const handleDismissFailedDraft = () => {
-    saveSessionView(viewKey, { failedDraft: null });
+  const handleResolveFailedDraft = (action: "restore" | "dismiss") => {
+    if (sending && action === "restore") return;
+    setInputText(resolveSessionDraft(viewKey, action));
     setFailedDraft(null);
-  };
-
-  const handleRestoreFailedDraft = () => {
-    if (!failedDraft || sending) return;
-    const restored = restoreFailedDraftToInput(inputTextRef.current, failedDraft);
-    updateInputText(restored.inputText);
-    handleDismissFailedDraft();
   };
 
   const handleAbort = async () => {
@@ -754,12 +715,8 @@ export function SessionWorkspace({
   };
 
   /** Answer the agent's ask_user question with one of its choices. */
-  const handleAnswer = async (answer: string) => {
-    if (sending || failedDraft) return;
-    const requestId = `mobile-${session.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    isNearBottomRef.current = true;
-    await submitMessage({ requestId, content: answer, whenBusy: "steer" }, sessionRef.current.question?.id);
-  };
+  const handleAnswer = (choice: string) =>
+    submitMessage({ choice, answers: sessionRef.current.question?.id });
 
   const handleMentionPath = (mentionToken: string) => {
     updateInputText((prev) => {
@@ -1214,13 +1171,13 @@ export function SessionWorkspace({
                   {failedDraft.error}
                 </Text>
               </View>
-              <Pressable onPress={() => { void handleRetryFailedDraft(); }} style={styles.failedAction}>
+              <Pressable onPress={() => { void submitMessage("retry"); }} style={styles.failedAction}>
                 <Text style={styles.failedActionText}>重试</Text>
               </Pressable>
-              <Pressable onPress={handleRestoreFailedDraft} style={styles.failedAction}>
+              <Pressable onPress={() => handleResolveFailedDraft("restore")} style={styles.failedAction}>
                 <Text style={styles.failedActionMuted}>编辑</Text>
               </Pressable>
-              <Pressable onPress={handleDismissFailedDraft} hitSlop={8}>
+              <Pressable onPress={() => handleResolveFailedDraft("dismiss")} hitSlop={8}>
                 <Text style={styles.failedActionMuted}>×</Text>
               </Pressable>
             </View>

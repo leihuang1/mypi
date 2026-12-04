@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import type { ArchiveRequest, ShipPreview, ShipRequest } from "@mypi/shared";
+import type { ArchiveRequest, SendMessageRequest, ShipPreview, ShipRequest } from "@mypi/shared";
+import { sessionViewKey } from "../src/store/session-view-store.js";
 import { loadScreenHandlers } from "./screen-handlers.js";
+import { memorySessionViews } from "./session-view-fixture.js";
 
 type Button = { text: string; onPress?: () => void };
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -12,17 +14,24 @@ function screen(client: Record<string, unknown>, session: Record<string, unknown
   const updates: any[] = [];
   const opened: string[] = [];
   const sent: { content: string; whenBusy?: string }[] = [];
-  const views: Record<string, any> = {};
   const state: Record<string, any> = {
-    session,
-    client: { sendMessage: async (_id: string, request: { content: string; whenBusy?: string }) => { sent.push(request); }, ...client },
+    ...memorySessionViews(),
+    serverId: "server", viewKey: sessionViewKey("server", "s1"), session,
+    client: {
+      getSession: async () => session,
+      sendMessage: async (_id: string, request: SendMessageRequest) => {
+        sent.push(request);
+        return { requestId: request.requestId, submissionId: sent.length, status: "queued" };
+      },
+      ...client,
+    },
     workspace: { info: { isGitRepo: true, clean: false, files: [] }, loading: false, stale: false, error: null },
     activeTab: "review",
     topSheet: null, controlBusy: false, shipPreview: null, shipPreviewError: null, shipMessage: "", sending: false, failedDraft: null, error: null,
     mountedRef: { current: true }, currentSessionIdRef: { current: "s1" }, isNearBottomRef: { current: false },
     controlBusyRef: { current: false }, previewGenRef: { current: 0 }, sessionRef: { current: session },
     shipMessageEditedRef: { current: false },
-    summaryGenRef: { current: 0 }, lastSummaryAtRef: { current: 0 }, answeredRef: { current: new Map() }, withdrawnRef: { current: new Set() }, viewKey: "v",
+    summaryGenRef: { current: 0 }, lastSummaryAtRef: { current: 0 }, answeredRef: { current: new Map() }, withdrawnRef: { current: new Set() },
     onSessionUpdated: (summary: any) => { updates.push(summary); state.session = summary; },
     timers: [] as (() => void)[],
     setTimeout: (fn: () => void) => { state.timers.push(fn); return 0; },
@@ -30,9 +39,6 @@ function screen(client: Record<string, unknown>, session: Record<string, unknown
     Linking: { openURL: async (url: string) => { opened.push(url); } },
     LayoutAnimation: { configureNext: () => {}, Presets: { easeInEaseOut: {} } },
     setBottomTray: () => {},
-    saveSessionView: (key: string, patch: object) => { views[key] = { ...views[key], ...patch }; },
-    getSessionView: (key: string) => views[key] ?? {},
-    persistSessionViews: async () => {},
   };
   for (const name of ["activeTab", "shipPreview", "shipPreviewError", "shipMessage", "controlBusy", "sending", "failedDraft"]) {
     state[`set${name[0].toUpperCase()}${name.slice(1)}`] = (value: unknown) => {
@@ -46,7 +52,7 @@ function screen(client: Record<string, unknown>, session: Record<string, unknown
   const handlers = loadScreenHandlers(
     new URL("../src/components/SessionWorkspace.tsx", import.meta.url),
     ["claimControl", "releaseControl", "setTopSheet", "applySummary", "appliedLocally", "refreshSummary", "openPr",
-      "loadShipPreview", "switchTab", "submitMessage", "handleRetryFailedDraft", "handleAbortSubmission", "handleShip", "handleArchive", "handleAnswer"],
+      "loadShipPreview", "switchTab", "submitMessage", "handleAbortSubmission", "handleShip", "handleArchive", "handleAnswer"],
     state,
   );
   return { state: handlers, alerts, updates, opened, sent };
@@ -152,6 +158,20 @@ it("answers the agent's question with the chosen text, and the question goes onc
   assert.equal(sent.length, 1, "not while a message is being sent");
 });
 
+it("retains an unconfirmed answer without updating a screen the user has left", async () => {
+  const response = deferred<never>();
+  const { state, updates } = screen({ sendMessage: () => response.promise }, { id: "s1", question: { id: 7 } });
+  const answering = state.handleAnswer("Yes");
+  await tick();
+  state.mountedRef.current = false;
+  response.reject(new Error("Offline"));
+  await answering;
+  assert.deepEqual(updates, []);
+  assert.equal(state.error, null);
+  const failed = state.getSessionView(state.viewKey).failedDraft;
+  assert.deepEqual([failed.content, failed.answers, failed.error], ["Yes", 7, "Offline"]);
+});
+
 it("keeps one request at a time, the latest preview, and the newest summary", async () => {
   const shipping = deferred<unknown>();
   const previews = [deferred<ShipPreview>(), deferred<ShipPreview>()];
@@ -223,7 +243,7 @@ it("keeps an answered question gone and a newer one shown, in whatever order sum
   await retry.state.handleAnswer("tabs");
   assert.equal(retry.state.failedDraft.answers, 5, "kept with the draft");
   retry.state.applySummary({ id: "s1", updatedAt: 2, status: "needs_you", question: { text: "Deploy now?", id: 9 } });
-  await retry.state.handleRetryFailedDraft();
+  await retry.state.submitMessage("retry");
   assert.deepEqual([retry.updates.at(-1).status, retry.updates.at(-1).question?.text], ["needs_you", "Deploy now?"]);
 
   const withdrawn = screen({
