@@ -33,6 +33,18 @@ export interface MyPiClientOptions {
   token: string;
 }
 
+export class MyPiApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "MyPiApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export interface ConnectPairingPayload {
   url: string;
   fallbackUrls?: string[];
@@ -174,22 +186,26 @@ export class MyPiClient {
     });
     if (!res.ok) {
       let message = `HTTP ${res.status}`;
+      let code: string | undefined;
       try {
-        const body = (await res.json()) as { error?: { message?: string } };
+        const body = (await res.json()) as { error?: { code?: string; message?: string } };
         if (body?.error?.message) {
           message = body.error.message;
+        }
+        if (body?.error?.code) {
+          code = body.error.code;
         }
       } catch {
         // Fallback to status code
       }
-      throw new Error(message);
+      throw new MyPiApiError(message, res.status, code);
     }
     return (await res.json()) as T;
   }
 
   async healthz(): Promise<{ ok: boolean }> {
     const res = await fetch(`${this.baseUrl}/healthz`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw new MyPiApiError(`HTTP ${res.status}`, res.status);
     return (await res.json()) as { ok: boolean };
   }
 

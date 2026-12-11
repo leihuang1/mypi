@@ -184,7 +184,10 @@ export function SessionWorkspace({
   const isNearBottomRef = useRef(savedView.following);
   const restoreScrollRef = useRef(true);
   const attachScroll = useCallback((node: ScrollView | null) => {
-    if (node !== scrollRef.current) restoreScrollRef.current = true;
+    if (node !== scrollRef.current) {
+      restoreScrollRef.current = true;
+      userScrollingRef.current = false;
+    }
     scrollRef.current = node;
   }, []);
   const userScrollingRef = useRef(false);
@@ -444,13 +447,18 @@ export function SessionWorkspace({
     return `${liveState.items.length}:${lastTranscriptItem.id}:${lastTranscriptItem.text.length}`;
   }, [liveState.items.length, lastTranscriptItem]);
 
-  useEffect(() => {
+  const syncTranscriptProgress = () => {
     if (!snapshotReady) return;
     if (activeTab === "chat" && !showChanges && isNearBottomRef.current) {
+      setHasNewMessages(false);
       saveSessionView(viewKey, { advanceKey: transcriptAdvanceKey });
     } else if (transcriptAdvanceKey !== getSessionView(viewKey).advanceKey) {
       setHasNewMessages(true);
     }
+  };
+
+  useEffect(() => {
+    syncTranscriptProgress();
   }, [transcriptAdvanceKey, activeTab, snapshotReady, viewKey, showChanges]);
 
   const scrollToLatest = () => {
@@ -730,8 +738,6 @@ export function SessionWorkspace({
   };
 
   const openFullDiffPanel = () => {
-    isNearBottomRef.current = false;
-    saveSessionView(viewKey, { following: false });
     Keyboard.dismiss();
     setBottomTray(null);
     setShowChanges(true);
@@ -1247,12 +1253,16 @@ export function SessionWorkspace({
                 onChangeText={setQuickFilter}
                 placeholder="筛选当前目录…"
                 placeholderTextColor={colors.textFaint}
-                style={styles.popoverInput}
+                style={styles.trayInput}
               />
               {loadingQuickFiles ? (
                 <ActivityIndicator color={colors.textMuted} style={{ paddingVertical: 10 }} />
               ) : (
-                <ScrollView style={{ maxHeight: 160 }} contentContainerStyle={{ gap: 4 }}>
+                <ScrollView
+                  style={{ maxHeight: 160 }}
+                  contentContainerStyle={{ gap: 4 }}
+                  keyboardShouldPersistTaps="handled"
+                >
                   {filteredQuickDirs.map((d) => (
                     <Pressable
                       key={d.path}
@@ -1753,6 +1763,16 @@ const styles = StyleSheet.create({
   inlineFormRow: { flexDirection: "row", alignItems: "center", gap: 8 },
   popoverInput: {
     flex: 1,
+    height: 38,
+    backgroundColor: colors.surfaceSunken,
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.borderStrong,
+    paddingHorizontal: 10,
+    color: colors.text,
+    fontSize: font.small,
+  },
+  trayInput: {
     height: 38,
     backgroundColor: colors.surfaceSunken,
     borderRadius: radius.sm,

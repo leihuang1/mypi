@@ -39,6 +39,7 @@ export function FileBrowserPanel({
   showFiles = true,
   fullHeight = false,
   onSelectDirectory,
+  onBrowseStateChange,
   onSetSessionCwd,
   onMentionPath,
 }: {
@@ -49,6 +50,7 @@ export function FileBrowserPanel({
   showFiles?: boolean;
   fullHeight?: boolean;
   onSelectDirectory?: (dirPath: string) => void;
+  onBrowseStateChange?: (state: { path: string | null; busy: boolean }) => void;
   onSetSessionCwd?: (dirPath: string) => Promise<void> | void;
   onMentionPath?: (mentionToken: string, fullPath: string) => void;
 }) {
@@ -78,10 +80,26 @@ export function FileBrowserPanel({
   );
   const [loadingFile, setLoadingFile] = useState(false);
 
-  // Sequence numbers to prevent out-of-order responses from overwriting latest selection
+  // Sequence numbers & mount tracking to prevent stale/post-unmount responses from overwriting state
   const breadcrumbRef = useRef<ScrollView>(null);
+  const mountedRef = useRef(true);
   const dirReqIdRef = useRef(0);
   const previewReqIdRef = useRef(0);
+  const loadingRef = useRef(false);
+  const actionBusyRef = useRef(false);
+  const loadedPathRef = useRef<string | null>(null);
+  const onBrowseStateChangeRef = useRef(onBrowseStateChange);
+  onBrowseStateChangeRef.current = onBrowseStateChange;
+  const onSelectDirectoryRef = useRef(onSelectDirectory);
+  onSelectDirectoryRef.current = onSelectDirectory;
+
+  const emitBrowseState = () => {
+    if (!mountedRef.current) return;
+    onBrowseStateChangeRef.current?.({
+      path: loadedPathRef.current,
+      busy: loadingRef.current || actionBusyRef.current,
+    });
+  };
 
   const clearPreviewState = () => {
     previewReqIdRef.current += 1;
@@ -93,32 +111,40 @@ export function FileBrowserPanel({
     targetPath?: string,
     hiddenOverride?: boolean,
   ): Promise<void> => {
+    if (!mountedRef.current) return;
     const reqId = ++dirReqIdRef.current;
     const useHidden =
       hiddenOverride !== undefined ? hiddenOverride : includeHidden;
+    loadingRef.current = true;
     setLoading(true);
     setError(null);
+    emitBrowseState();
     try {
       const res = await client.listDirs(targetPath, {
         includeHidden: useHidden,
       });
-      if (dirReqIdRef.current !== reqId) return;
+      if (!mountedRef.current || dirReqIdRef.current !== reqId) return;
+      loadedPathRef.current = res.path;
+      loadingRef.current = false;
       setListing(res);
       setPathInputValue(res.path);
-      onSelectDirectory?.(res.path);
+      setLoading(false);
+      onSelectDirectoryRef.current?.(res.path);
+      emitBrowseState();
     } catch (err) {
-      if (dirReqIdRef.current !== reqId) return;
+      if (!mountedRef.current || dirReqIdRef.current !== reqId) return;
+      loadingRef.current = false;
+      setLoading(false);
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (dirReqIdRef.current === reqId) {
-        setLoading(false);
-      }
+      emitBrowseState();
     }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadDir(initialPath || sessionCwd || startDirs[0] || undefined);
     return () => {
+      mountedRef.current = false;
       dirReqIdRef.current += 1;
       previewReqIdRef.current += 1;
     };
@@ -172,10 +198,12 @@ export function FileBrowserPanel({
         path: currentPath,
         bookmarked: !isBookmarked,
       });
+      if (!mountedRef.current) return;
       setListing((prev) =>
         prev ? { ...prev, bookmarks: res.bookmarks } : prev,
       );
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -187,59 +215,76 @@ export function FileBrowserPanel({
   };
 
   const handleCreateDir = async () => {
-    if (!currentPath || !newDirName.trim() || actionBusy) return;
+    if (!currentPath || !newDirName.trim() || actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionBusy(true);
     setError(null);
+    emitBrowseState();
     try {
       const created = await client.createDirectory({
         parentPath: currentPath,
         name: newDirName.trim(),
         gitInit: newDirGitInit,
       });
+      if (!mountedRef.current) return;
       setNewDirName("");
       setActiveAction(null);
       await loadDir(created.path);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setActionBusy(false);
+      actionBusyRef.current = false;
+      if (mountedRef.current) {
+        setActionBusy(false);
+        emitBrowseState();
+      }
     }
   };
 
   const handleGitClone = async () => {
-    if (!currentPath || !cloneRepoUrl.trim() || actionBusy) return;
+    if (!currentPath || !cloneRepoUrl.trim() || actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionBusy(true);
     setError(null);
+    emitBrowseState();
     try {
       const cloned = await client.gitClone({
         targetParentDir: currentPath,
         repoUrl: cloneRepoUrl.trim(),
         folderName: cloneFolderName.trim() || undefined,
       });
+      if (!mountedRef.current) return;
       setCloneRepoUrl("");
       setCloneFolderName("");
       setActiveAction(null);
       await loadDir(cloned.path);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setActionBusy(false);
+      actionBusyRef.current = false;
+      if (mountedRef.current) {
+        setActionBusy(false);
+        emitBrowseState();
+      }
     }
   };
 
   const handleOpenFilePreview = async (filePath: string) => {
+    if (!mountedRef.current) return;
     const reqId = ++previewReqIdRef.current;
     setLoadingFile(true);
     setError(null);
     try {
       const preview = await client.readFilePreview(filePath);
-      if (previewReqIdRef.current !== reqId) return;
+      if (!mountedRef.current || previewReqIdRef.current !== reqId) return;
       setPreviewFile(preview);
     } catch (err) {
-      if (previewReqIdRef.current !== reqId) return;
+      if (!mountedRef.current || previewReqIdRef.current !== reqId) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (previewReqIdRef.current === reqId) {
+      if (mountedRef.current && previewReqIdRef.current === reqId) {
         setLoadingFile(false);
       }
     }
@@ -265,6 +310,7 @@ export function FileBrowserPanel({
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
             style={styles.breadcrumbScroll}
             contentContainerStyle={styles.breadcrumbRow}
             ref={breadcrumbRef}
@@ -363,6 +409,7 @@ export function FileBrowserPanel({
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
           style={styles.quickScroll}
           contentContainerStyle={styles.quickRow}
         >
@@ -608,6 +655,7 @@ export function FileBrowserPanel({
         <ScrollView
           style={fullHeight ? styles.entriesScrollFull : styles.entriesScroll}
           contentContainerStyle={styles.entriesContent}
+          keyboardShouldPersistTaps="handled"
           nestedScrollEnabled
         >
           {filteredDirs.map((d) => (

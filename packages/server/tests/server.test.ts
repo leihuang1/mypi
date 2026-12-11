@@ -522,6 +522,16 @@ describe("@mypi/server integration test", () => {
       });
       assert.equal(badRes.status, 400);
 
+      // Missing/deleted working directory rejected with 400 (not 500) so mobile unlocks the form.
+      const missingDir = path.join(tmpRoot, "deleted-repo");
+      await assert.rejects(
+        afterRestartClient.createSession({ requestId: "create-missing-dir", cwd: missingDir }),
+        (err: unknown) =>
+          err instanceof Error &&
+          /Working directory does not exist/.test(err.message) &&
+          (err as { status?: number }).status === 400,
+      );
+
       await running.close();
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

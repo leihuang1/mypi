@@ -861,8 +861,8 @@ export class HarnessManager {
       const resolvedCwd = this.expandUserPath(
         req.cwd || this.startDirs[0] || os.homedir(),
       );
-      if (!fs.existsSync(resolvedCwd)) {
-        throw new Error(`Working directory does not exist: ${resolvedCwd}`);
+      if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
+        throw new BadRequestError(`Working directory does not exist: ${resolvedCwd}`);
       }
 
       const id = crypto.randomUUID().slice(0, 8);
@@ -940,7 +940,7 @@ export class HarnessManager {
             !fs.existsSync(resolvedCwd) ||
             !fs.statSync(resolvedCwd).isDirectory()
           ) {
-            throw new Error(`Working directory does not exist: ${resolvedCwd}`);
+            throw new BadRequestError(`Working directory does not exist: ${resolvedCwd}`);
           }
           // Real paths: a symlink in the worktree may lead back to the checkout, and /var is /private/var.
           const relative = meta.worktree && path.relative(fs.realpathSync(meta.worktree.path), fs.realpathSync(resolvedCwd));

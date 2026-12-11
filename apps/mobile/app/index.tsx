@@ -300,6 +300,8 @@ export default function InboxScreen() {
             refreshing={loading}
             onRefresh={() => { void refreshHub(); }}
             tintColor={colors.textMuted}
+            colors={[colors.text]}
+            progressBackgroundColor={colors.surfaceRaised}
           />
         }
       >
@@ -404,7 +406,7 @@ export default function InboxScreen() {
                   onLongPress={() => confirmDelete(item)}
                   style={({ pressed }) => pressed && styles.pressed}
                 >
-                  <CardMeta session={item} />
+                  <CardMeta session={item} hideBranch={Boolean(item.branch)} />
                   <Text style={styles.cardTitle} numberOfLines={2}>
                     {item.name}
                   </Text>
@@ -412,7 +414,7 @@ export default function InboxScreen() {
                 {item.branch && (
                   <View style={styles.readyActions}>
                     <Text style={styles.branchInline} numberOfLines={1}>
-                      {item.branch}
+                      {item.baseRef ? `${item.baseRef} → ${item.branch}` : item.branch}
                     </Text>
                     <Pressable
                       onPress={() => openSession(item, "review")}
@@ -518,17 +520,19 @@ function CardMeta({
   session,
   rightText,
   rightTint,
+  hideBranch = false,
 }: {
   session: SessionSummary;
   rightText?: string;
   rightTint?: string;
+  hideBranch?: boolean;
 }) {
   return (
     <View style={styles.metaRow}>
       <Text style={styles.repoText} numberOfLines={1}>
         {repoDisplayName(session)}
       </Text>
-      {session.branch ? (
+      {!hideBranch && session.branch ? (
         <Text style={styles.branchText} numberOfLines={1}>
           {session.branch}
         </Text>

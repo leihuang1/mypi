@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -116,19 +117,41 @@ function NewSessionForm({
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pendingSession, setPendingSession] = useState<SessionSummary | null>(null);
+  const [unconfirmedCreate, setUnconfirmedCreate] = useState(false);
+  const [dirPickerOpen, setDirPickerOpen] = useState(false);
+  const [dirPickerSession, setDirPickerSession] = useState(0);
+  const [draftDir, setDraftDir] = useState<string>(device.startDirs[0] || "");
+  const [dirPickerBusy, setDirPickerBusy] = useState(false);
 
   const mountedRef = useRef(true);
+  const creatingRef = useRef(false);
   const createReqIdRef = useRef(0);
   const sourceEpochRef = useRef(getNavEpoch());
   const pendingCreateRef = useRef<PendingCreation | null>(null);
   /** Idempotency key reused across retries if POST /v1/sessions drops its response (#3). */
   const createRequestIdRef = useRef<string | null>(null);
+  /** Once any attempt with createRequestIdRef had an uncertain outcome, never clear the key on a later 4xx retry. */
+  const unconfirmedCreateRef = useRef(false);
+  const dirPickerSessionRef = useRef(0);
+  const dirPickerOpenRef = useRef(false);
+
+  const createRequestLocked = creating || unconfirmedCreate;
+  const creationParamsLocked = createRequestLocked || Boolean(pendingSession);
+  const isCreationLocked = () =>
+    creatingRef.current ||
+    creating ||
+    Boolean(pendingCreateRef.current) ||
+    Boolean(pendingSession) ||
+    Boolean(createRequestIdRef.current) ||
+    unconfirmedCreate;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       createReqIdRef.current += 1;
+      dirPickerSessionRef.current += 1;
+      dirPickerOpenRef.current = false;
     };
   }, []);
 
@@ -147,7 +170,47 @@ function NewSessionForm({
     return supported && supported.length > 0 ? supported : DEFAULT_THINKING_LEVELS;
   }, [modelSummary]);
 
+  const openDirPicker = () => {
+    if (isCreationLocked()) return;
+    const nextSession = dirPickerSessionRef.current + 1;
+    dirPickerSessionRef.current = nextSession;
+    dirPickerOpenRef.current = true;
+    setDirPickerSession(nextSession);
+    setDraftDir("");
+    setDirPickerBusy(true);
+    setDirPickerOpen(true);
+  };
+
+  const closeDirPicker = () => {
+    dirPickerSessionRef.current += 1;
+    dirPickerOpenRef.current = false;
+    setDirPickerOpen(false);
+    setDirPickerBusy(false);
+  };
+
+  const handleDirBrowseState = (
+    pickerSession: number,
+    next: { path: string | null; busy: boolean },
+  ) => {
+    if (!mountedRef.current || !dirPickerOpenRef.current || dirPickerSessionRef.current !== pickerSession) {
+      return;
+    }
+    setDirPickerBusy(next.busy);
+    if (next.path) {
+      setDraftDir(next.path);
+    }
+  };
+
+  const confirmDirPicker = () => {
+    if (isCreationLocked() || !dirPickerOpenRef.current || dirPickerBusy || !draftDir.trim()) {
+      return;
+    }
+    setCurrentDir(draftDir.trim());
+    closeDirPicker();
+  };
+
   const handleClose = () => {
+    closeDirPicker();
     createReqIdRef.current += 1;
     bumpNavEpoch();
     if (router.canGoBack()) {
@@ -158,16 +221,19 @@ function NewSessionForm({
   };
 
   const handleCreate = async () => {
-    if (creating) return;
+    if (creatingRef.current || creating) return;
     if (!currentDir.trim()) {
       setError("请选择一个项目目录。");
       return;
     }
+    closeDirPicker();
     const reqId = ++createReqIdRef.current;
     const epoch = sourceEpochRef.current;
     const targetServerId = serverId;
     const trimmedPrompt = prompt.trim();
+    const wasUnconfirmed = unconfirmedCreateRef.current;
 
+    creatingRef.current = true;
     setCreating(true);
     setError(null);
     try {
@@ -212,6 +278,8 @@ function NewSessionForm({
           ponytail,
         });
         createRequestIdRef.current = null;
+        unconfirmedCreateRef.current = false;
+        setUnconfirmedCreate(false);
 
         // Record the created session immediately for this server so it isn't lost on retry or cancel.
         onSessionUpdated(created, targetServerId);
@@ -249,9 +317,31 @@ function NewSessionForm({
       );
     } catch (err) {
       if (!mountedRef.current || createReqIdRef.current !== reqId) return;
+      if (createRequestIdRef.current) {
+        const status =
+          typeof (err as { status?: unknown })?.status === "number"
+            ? (err as { status: number }).status
+            : undefined;
+        const definitelyRejected =
+          !wasUnconfirmed &&
+          status !== undefined &&
+          status >= 400 &&
+          status < 500 &&
+          status !== 408 &&
+          status !== 429;
+        if (definitelyRejected) {
+          createRequestIdRef.current = null;
+          unconfirmedCreateRef.current = false;
+          setUnconfirmedCreate(false);
+        } else {
+          unconfirmedCreateRef.current = true;
+          setUnconfirmedCreate(true);
+        }
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current && createReqIdRef.current === reqId) {
+        creatingRef.current = false;
         setCreating(false);
       }
     }
@@ -296,46 +386,57 @@ function NewSessionForm({
           <TextInput
             value={prompt}
             onChangeText={setPrompt}
+            editable={!createRequestLocked}
             multiline
             placeholder="输入首条指令（留空则仅创建空会话）…"
             placeholderTextColor={colors.textFaint}
-            style={styles.promptInput}
+            style={[styles.promptInput, createRequestLocked && styles.disabled]}
           />
           {!pendingSession && (
             <TextInput
               value={sessionName}
               onChangeText={setSessionName}
+              editable={!creationParamsLocked}
               placeholder="可选标题（默认取首行指令）"
               placeholderTextColor={colors.textFaint}
-              style={styles.titleInput}
+              style={[styles.titleInput, creationParamsLocked && styles.disabled]}
             />
           )}
         </View>
 
-        {/* 2. Repository / folder picker (locked once session already created on retry) */}
+        {/* 2. Repository / folder picker (compact row + full-screen modal; locked while creating or retry-pending) */}
         {!pendingSession && (
           <View style={styles.section}>
-            <View style={styles.sectionRow}>
-              <Text style={styles.sectionLabel}>项目目录</Text>
-              <Text style={styles.selectedPath} numberOfLines={1} ellipsizeMode="middle">
-                {currentDir || "未选择"}
+            <Text style={styles.sectionLabel}>项目目录</Text>
+            <Pressable
+              onPress={openDirPicker}
+              disabled={creationParamsLocked}
+              style={({ pressed }) => [
+                styles.dirPickerRow,
+                creationParamsLocked && styles.disabled,
+                pressed && styles.pressed,
+              ]}
+            >
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={styles.dirPickerName} numberOfLines={1}>
+                  {currentDir
+                    ? currentDir.replace(/\/+$/, "").split("/").pop() || currentDir
+                    : "选择项目目录"}
+                </Text>
+                <Text style={styles.dirPickerPath} numberOfLines={1} ellipsizeMode="middle">
+                  {currentDir || "点击浏览开发机目录或克隆仓库"}
+                </Text>
+              </View>
+              <Text style={styles.dirPickerAction}>
+                {creationParamsLocked ? "已锁定" : "更改 ›"}
               </Text>
-            </View>
-            <View style={styles.browserCard}>
-              <FileBrowserPanel
-                client={client}
-                initialPath={currentDir || undefined}
-                startDirs={device.startDirs}
-                showFiles={false}
-                onSelectDirectory={(dirPath) => setCurrentDir(dirPath)}
-              />
-            </View>
+            </Pressable>
           </View>
         )}
 
         {/* 3. Model, thinking effort, ponytail */}
         {!pendingSession && (
-          <View style={styles.section}>
+          <View style={[styles.section, creationParamsLocked && styles.disabled]}>
             <Text style={styles.sectionLabel}>模型</Text>
             <ScrollView
               horizontal
@@ -349,6 +450,7 @@ function NewSessionForm({
                 return (
                   <Pressable
                     key={`${m.provider}/${m.modelId}`}
+                    disabled={creationParamsLocked}
                     onPress={() => {
                       setSelectedModel({ provider: m.provider, modelId: m.modelId });
                       if (m.thinkingLevels.length > 0 && !m.thinkingLevels.includes(thinkingLevel)) {
@@ -372,6 +474,7 @@ function NewSessionForm({
                 return (
                   <Pressable
                     key={lvl}
+                    disabled={creationParamsLocked}
                     onPress={() => setThinkingLevel(lvl)}
                     style={[styles.pill, active && styles.pillActive]}
                   >
@@ -384,6 +487,7 @@ function NewSessionForm({
             </View>
 
             <Pressable
+              disabled={creationParamsLocked}
               onPress={() => setPonytail((v) => !v)}
               style={styles.toggleRow}
             >
@@ -397,6 +501,15 @@ function NewSessionForm({
                 </Text>
               </View>
             </Pressable>
+          </View>
+        )}
+
+        {unconfirmedCreate && !pendingSession && (
+          <View style={styles.pendingCard}>
+            <Text style={styles.pendingTitle}>创建结果待确认</Text>
+            <Text style={styles.pendingSub}>
+              上次创建请求未收到回包，参数已锁定。重试将沿用同一目录与 requestId 避免重复建会话；如需更换目录请先取消并返回收件箱确认。
+            </Text>
           </View>
         )}
 
@@ -428,9 +541,11 @@ function NewSessionForm({
                 ? prompt.trim()
                   ? "重试发送首条指令"
                   : "进入已创建会话"
-                : prompt.trim()
-                  ? "创建并开始运行"
-                  : "创建会话"}
+                : unconfirmedCreate
+                  ? "重试创建会话"
+                  : prompt.trim()
+                    ? "创建并开始运行"
+                    : "创建会话"}
             </Text>
           )}
         </Pressable>
@@ -444,6 +559,58 @@ function NewSessionForm({
           </Pressable>
         )}
       </ScrollView>
+
+      <Modal
+        visible={dirPickerOpen}
+        animationType="slide"
+        onRequestClose={closeDirPicker}
+      >
+        <KeyboardAvoidingView
+          style={[styles.modalRoot, { paddingTop: insets.top }]}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.modalHeader}>
+            <Text style={styles.modalTitle}>选择项目目录</Text>
+            <Pressable
+              onPress={closeDirPicker}
+              style={({ pressed }) => [styles.modalDoneBtn, pressed && styles.pressed]}
+            >
+              <Text style={styles.modalDoneText}>取消</Text>
+            </Pressable>
+          </View>
+          <View style={styles.modalBody}>
+            {dirPickerOpen && (
+              <FileBrowserPanel
+                key={dirPickerSession}
+                client={client}
+                initialPath={currentDir || undefined}
+                startDirs={device.startDirs}
+                showFiles={false}
+                fullHeight
+                onBrowseStateChange={(next) => {
+                  handleDirBrowseState(dirPickerSession, next);
+                }}
+              />
+            )}
+          </View>
+          <View style={[styles.modalFooter, { paddingBottom: Math.max(insets.bottom, 14) }]}>
+            <Text style={styles.modalPathHint} numberOfLines={1} ellipsizeMode="middle">
+              {dirPickerBusy ? "正在加载目录…" : draftDir || "未选择目录"}
+            </Text>
+            <Pressable
+              onPress={confirmDirPicker}
+              disabled={creationParamsLocked || dirPickerBusy || !draftDir.trim()}
+              style={({ pressed }) => [
+                styles.submitBtn,
+                (creationParamsLocked || dirPickerBusy || !draftDir.trim()) && styles.disabled,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={styles.submitText}>使用此目录</Text>
+            </Pressable>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -469,9 +636,7 @@ const styles = StyleSheet.create({
   scroll: { flex: 1 },
   content: { padding: space.lg, gap: 20 },
   section: { gap: 8 },
-  sectionRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 },
   sectionLabel: { color: colors.textMuted, fontSize: font.caption, fontWeight: "600" },
-  selectedPath: { color: colors.textFaint, fontSize: font.micro, fontFamily: MONO_FONT, flex: 1, textAlign: "right" },
   promptInput: {
     minHeight: 104,
     backgroundColor: colors.surface,
@@ -494,14 +659,50 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontSize: font.small,
   },
-  browserCard: {
+  dirPickerRow: {
+    flexDirection: "row",
+    alignItems: "center",
     backgroundColor: colors.surface,
     borderRadius: radius.md,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border,
-    overflow: "hidden",
-    padding: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 12,
   },
+  dirPickerName: { color: colors.text, fontSize: font.small, fontWeight: "600" },
+  dirPickerPath: { color: colors.textFaint, fontSize: font.micro, fontFamily: MONO_FONT },
+  dirPickerAction: { color: colors.accentText, fontSize: font.caption, fontWeight: "600" },
+  modalRoot: { flex: 1, backgroundColor: colors.bg },
+  modalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: space.lg,
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+  },
+  modalTitle: { color: colors.text, fontSize: font.title, fontWeight: "600" },
+  modalDoneBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border,
+  },
+  modalDoneText: { color: colors.text, fontSize: font.caption, fontWeight: "600" },
+  modalBody: { flex: 1, paddingHorizontal: space.md, paddingTop: space.sm },
+  modalFooter: {
+    paddingHorizontal: space.lg,
+    paddingTop: 10,
+    gap: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
+    backgroundColor: colors.surface,
+  },
+  modalPathHint: { color: colors.textMuted, fontSize: font.micro, fontFamily: MONO_FONT },
   pillRow: { gap: 8, paddingVertical: 2 },
   wrapRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   pill: {

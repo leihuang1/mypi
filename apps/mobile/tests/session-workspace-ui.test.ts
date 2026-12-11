@@ -53,4 +53,23 @@ describe("SessionWorkspace & Route UI regressions (#1, #4, #5, #7, #8, #9)", () 
     assert.match(pairRouteSource, /deleteServer\(id\)\.catch\(/);
     assert.match(pairRouteSource, /移除服务器失败/);
   });
+
+  it("uses fixed-height trayInput (no flex: 1) in column mention tray and keeps keyboard-friendly scroll views", () => {
+    assert.match(workspaceSource, /placeholder="筛选当前目录…"[\s\S]*style=\{styles\.trayInput\}/);
+    const trayStyle = workspaceSource.match(/trayInput:\s*\{[^}]*\}/)?.[0] ?? "";
+    assert.match(trayStyle, /height:\s*38/);
+    assert.equal(trayStyle.includes("flex:"), false, "column TextInput must not use flex: 1");
+    assert.match(workspaceSource, /<ScrollView[\s\S]*maxHeight:\s*160[\s\S]*keyboardShouldPersistTaps="handled"/);
+
+    const browserSource = fs.readFileSync(
+      new URL("../src/components/FileBrowserPanel.tsx", import.meta.url),
+      "utf8",
+    );
+    assert.match(browserSource, /entriesScrollFull[\s\S]*keyboardShouldPersistTaps="handled"/);
+    assert.match(browserSource, /keyboardShouldPersistTaps="handled"[\s\S]*breadcrumbScroll/);
+    assert.match(browserSource, /keyboardShouldPersistTaps="handled"[\s\S]*quickScroll/);
+
+    const newRouteSource = fs.readFileSync(new URL("../app/new.tsx", import.meta.url), "utf8");
+    assert.match(newRouteSource, /<Modal[\s\S]*<KeyboardAvoidingView/);
+  });
 });
