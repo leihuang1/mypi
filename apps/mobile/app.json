@@ -7,6 +7,12 @@
     "userInterfaceStyle": "dark",
     "newArchEnabled": false,
     "scheme": "mypi",
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#090B0E"
+    },
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "dev.mypi.app",
@@ -18,6 +24,10 @@
     },
     "android": {
       "package": "dev.mypi.app",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0E121B"
+      },
       "usesCleartextTraffic": true,
       "allowBackup": false,
       "permissions": [
@@ -34,7 +44,8 @@
       ]
     ],
     "web": {
-      "bundler": "metro"
+      "bundler": "metro",
+      "favicon": "./assets/favicon.png"
     }
   }
 }

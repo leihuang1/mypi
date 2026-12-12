@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bgA3" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0%" stop-color="#171E2C"/>
+      <stop offset="50%" stop-color="#0E121B"/>
+      <stop offset="100%" stop-color="#080A0F"/>
+    </linearGradient>
+    <radialGradient id="glowA3" cx="56%" cy="34%" r="58%">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.12"/>
+      <stop offset="50%" stop-color="#4D9ABF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#080A0F" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bgA3)"/>
+  <rect width="1024" height="1024" fill="url(#glowA3)"/>
+
+  <defs>
+    <linearGradient id="coralA3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F7A698"/>
+      <stop offset="100%" stop-color="#E57B6D"/>
+    </linearGradient>
+    <linearGradient id="blueA3" x1="0" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#60B3DA"/>
+      <stop offset="100%" stop-color="#3A83A8"/>
+    </linearGradient>
+    <linearGradient id="goldA3" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0%" stop-color="#F8CF76"/>
+      <stop offset="100%" stop-color="#E4A938"/>
+    </linearGradient>
+    <filter id="layerSh" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="topSh" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#000000" flood-opacity="0.62"/>
+    </filter>
+  </defs>
+
+  <g filter="url(#layerSh)">
+    <path fill="url(#blueA3)" d="
+      M 274 334
+      H 350 Q 384 334 384 368
+      V 474 Q 384 494 404 494
+      H 526 Q 560 494 560 528
+      V 594 Q 560 628 526 628
+      H 404 Q 384 628 384 648
+      V 750 Q 384 784 350 784
+      H 274 Q 240 784 240 750
+      V 368 Q 240 334 274 334 Z"/>
+    <path fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2" d="
+      M 274 336
+      H 350 Q 382 336 382 368
+      V 474 Q 382 496 404 496
+      H 526 Q 558 496 558 528
+      V 594 Q 558 626 526 626
+      H 404 Q 382 626 382 648
+      V 750 Q 382 782 350 782
+      H 274 Q 242 782 242 750
+      V 368 Q 242 336 274 336 Z"/>
+  </g>
+  <g filter="url(#topSh)">
+    <path fill="url(#coralA3)" d="
+      M 274 242
+      H 576 Q 622 242 622 288
+      V 476 Q 622 522 576 522
+      H 520 Q 486 522 486 488
+      V 394 Q 486 376 468 376
+      H 274 Q 240 376 240 342
+      V 276 Q 240 242 274 242 Z"/>
+    <path fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2" d="
+      M 274 244
+      H 576 Q 620 244 620 288
+      V 476 Q 620 520 576 520
+      H 520 Q 488 520 488 488
+      V 394 Q 488 374 468 374
+      H 274 Q 242 374 242 342
+      V 276 Q 242 244 274 244 Z"/>
+  </g>
+  <g filter="url(#layerSh)">
+    <rect x="652" y="496" width="134" height="288" rx="36" fill="url(#goldA3)"/>
+    <rect x="654" y="498" width="130" height="284" rx="34" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2"/>
+  </g>
+  <g>
+    <circle cx="719" cy="364" r="76" fill="#34D399" opacity="0.08"/>
+    <circle cx="719" cy="364" r="64" fill="none" stroke="#34D399" stroke-opacity="0.34" stroke-width="4"/>
+    <circle cx="719" cy="364" r="36" fill="#34D399"/>
+  </g>
+</svg>
